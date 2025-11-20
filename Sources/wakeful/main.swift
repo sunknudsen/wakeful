@@ -6,6 +6,7 @@ import IOKit.pwr_mgt
 
 private enum Constants {
     static let assertionIdentifier = "com.sunknudsen.wakeful"
+    static let kIOMessageCanSystemSleep: UInt32 = 0xE0000270
     static let kIOMessageSystemWillSleep: UInt32 = 0xE0000280
     static let kIOMessageSystemHasPoweredOn: UInt32 = 0xE0000300
     static let ioBufferSize = 8192
@@ -238,9 +239,9 @@ final class WakefulRunner: @unchecked Sendable {
     
     private func createPowerAssertions() throws {
         let systemResult = IOPMAssertionCreateWithName(
-            kIOPMAssertionTypePreventSystemSleep as CFString,
+            kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
             IOPMAssertionLevel(kIOPMAssertionLevelOn),
-            "\(Constants.assertionIdentifier).preventsystemsleep" as CFString,
+            "\(Constants.assertionIdentifier).preventuseridlesystemsleep" as CFString,
             &assertionID
         )
         
@@ -288,6 +289,12 @@ final class WakefulRunner: @unchecked Sendable {
     
     private func handlePowerNotification(messageType: natural_t, messageArgument: UnsafeMutableRawPointer?) {
         switch messageType {
+        case Constants.kIOMessageCanSystemSleep:
+            if verbose {
+                print("\rIdle sleep detected, denying sleep…\r\n", terminator: "")
+            }
+            IOCancelPowerChange(rootPort, Int(bitPattern: messageArgument))
+            
         case Constants.kIOMessageSystemWillSleep:
             handleSystemWillSleep(messageArgument: messageArgument)
             
@@ -310,7 +317,7 @@ final class WakefulRunner: @unchecked Sendable {
         }
         
         if verbose {
-            print("\rSending interrupt signal (SIGINT) to child process…\r\n", terminator: "")
+            print("\rForced sleep detected, sending interrupt signal (SIGINT) to child process…\r\n", terminator: "")
         }
         
         kill(-childPID, SIGINT)
@@ -453,7 +460,7 @@ final class WakefulRunner: @unchecked Sendable {
         }
         
         if verbose {
-            print("\rReceived hangup signal, sending SIGINT to child process…\r\n", terminator: "")
+            print("\rReceived hangup signal, sending interrupt signal (SIGINT) to child process…\r\n", terminator: "")
         }
         
         kill(-childPID, SIGINT)
@@ -492,7 +499,7 @@ final class WakefulRunner: @unchecked Sendable {
         }
         
         if verbose {
-            print("\rReceived termination signal, sending SIGINT to child process…\r\n", terminator: "")
+            print("\rReceived termination signal, sending interrupt signal (SIGINT) to child process…\r\n", terminator: "")
         }
         
         kill(-childPID, SIGINT)
