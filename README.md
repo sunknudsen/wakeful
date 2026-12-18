@@ -34,7 +34,7 @@ Usage: wakeful [options] <command> [arguments...]
 
 Options:
   -d, --display                 Prevent computer and display from sleeping
-  -g, --grace-period <seconds>  Grace period for child process termination (default: 60)
+  -g, --grace-period <seconds>  Seconds between interrupt and termination signals (default: 15, maximum: 25)
   -h, --help                    Show this help message and exit
   -v, --verbose                 Make operation more talkative
   -V, --version                 Show version number and exit
@@ -42,6 +42,24 @@ Options:
 Example: wakeful watch ls -la
 
 ```
+
+## How it works
+
+Wakeful runs command and prevents automatic (idle) sleep until command exits.
+
+Forced sleep (closing lid or using Apple menu → Sleep) cannot be prevented — macOS sleeps 30 seconds after sleep is requested, whether or not apps are ready. Wakeful uses that window to shut down command as follows.
+
+1. Sends interrupt signal (SIGINT) to command’s process group so command can exit gracefully.
+2. Sends termination signal (SIGTERM) once grace period has elapsed (15 seconds by default, 25 seconds at most) when command is still running, leaving remaining time for command to clean up.
+3. Allows sleep as soon as command exits (or after 28 seconds when command is still running, in which case command is suspended during sleep and resumes on wake).
+
+> Heads-up: commands that need more than grace period to exit gracefully are interrupted by termination signal (SIGTERM) and commands still running 30 seconds after sleep is requested are suspended mid-shutdown — stop such commands using <kbd>Ctrl+C</kbd> before putting computer to sleep.
+
+Same sequence (minus sleep) applies when terminal is closed (SIGHUP) or when Wakeful is terminated (SIGTERM).
+
+Pressing <kbd>Ctrl+C</kbd> sends interrupt signal (SIGINT) and waits for command to exit, pressing <kbd>Ctrl+C</kbd> again sends termination signal (SIGTERM) and pressing <kbd>Ctrl+C</kbd> a third time kills command (SIGKILL).
+
+Wakeful exits once command has exited, using command’s exit status.
 
 ## Distribution
 

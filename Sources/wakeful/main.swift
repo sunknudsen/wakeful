@@ -11,9 +11,11 @@ private enum Constants {
     static let kIOMessageSystemHasPoweredOn: UInt32 = 0xE0000300
     static let ioBufferSize = 8192
     static let drainDelay: useconds_t = 100_000
-    static let terminationTimeout: TimeInterval = 2.0
-    static let defaultGracePeriod: TimeInterval = 60.0
     static let version = "1.2.0"
+    static let defaultGracePeriod: TimeInterval = 15.0
+    static let maximumGracePeriod: TimeInterval = 25.0
+    // macOS forces sleep 30 seconds after sleep notification unless acknowledged
+    static let sleepAcknowledgementTimeout: TimeInterval = 28.0
 }
 
 // MARK: - Type Aliases
@@ -193,28 +195,32 @@ final class WakefulRunner: @unchecked Sendable {
     private var displayAssertionID: IOPMAssertionID = 0
     private var childPID: pid_t = 0
     private let preventDisplaySleep: Bool
-    private let sleepGracePeriod: TimeInterval
+    private let gracePeriod: TimeInterval
     private let verbose: Bool
     
     private var hupSource: DispatchSourceSignal?
     private var signalSource: DispatchSourceSignal?
     private var termSource: DispatchSourceSignal?
     private var winchSource: DispatchSourceSignal?
+    private var childSource: DispatchSourceSignal?
     
     private var notifierPort: IONotificationPortRef?
     private var notifierObject: io_object_t = 0
     private var rootPort: io_connect_t = 0
     private var signalEscalation: SignalEscalation = .initial
+    private var escalationTimer: DispatchSourceTimer?
+    private var pendingSleepNotification: Int?
+    private var sleepDeadline: DispatchSourceTimer?
+    private var childStatus: Int32 = 0
     
-    private let processQueue = DispatchQueue(label: "com.wakeful.process")
     private var masterFD: FileDescriptor = -1
     private var terminalState = TerminalState()
     private var stdinSource: DispatchSourceRead?
     private var masterSource: DispatchSourceRead?
     
-    init(preventDisplaySleep: Bool, sleepGracePeriod: TimeInterval, verbose: Bool) {
+    init(preventDisplaySleep: Bool, gracePeriod: TimeInterval, verbose: Bool) {
         self.preventDisplaySleep = preventDisplaySleep
-        self.sleepGracePeriod = sleepGracePeriod
+        self.gracePeriod = gracePeriod
         self.verbose = verbose
     }
     
@@ -309,65 +315,99 @@ final class WakefulRunner: @unchecked Sendable {
     }
     
     private func handleSystemWillSleep(messageArgument: UnsafeMutableRawPointer?) {
-        // If no child process is running, allow sleep and exit
-        guard childPID > 0 else {
-            IOAllowPowerChange(rootPort, Int(bitPattern: messageArgument))
-            cleanup()
-            exit(0)
-        }
-        
-        if verbose {
-            print("\rForced sleep detected, sending interrupt signal (SIGINT) to child process…\r\n", terminator: "")
-        }
-        
-        kill(-childPID, SIGINT)
-        
-        let semaphore = DispatchSemaphore(value: 0)
-        processQueue.async { [weak self] in
-            self?.waitForChildTermination(semaphore: semaphore)
-        }
-        
-        _ = semaphore.wait(timeout: .now() + sleepGracePeriod + Constants.terminationTimeout)
-        
-        if verbose {
-            print("\rChild process terminated, allowing sleep…\r\n", terminator: "")
-        }
-        
-        releasePowerAssertions()
-        IOAllowPowerChange(rootPort, Int(bitPattern: messageArgument))
+        let notificationID = Int(bitPattern: messageArgument)
 
-        cleanup()
-        exit(0)
+        // If no child process is running, allow sleep
+        guard childPID > 0 else {
+            IOAllowPowerChange(rootPort, notificationID)
+            return
+        }
+
+        if verbose {
+            print("\rForced sleep detected…\r\n", terminator: "")
+        }
+
+        // Acknowledge earlier sleep notification (if any) before holding new one
+        acknowledgeSleep()
+        pendingSleepNotification = notificationID
+
+        requestShutdown()
+
+        // Sleep is acknowledged when child process exits (see reapChild) or, given macOS forces sleep
+        // 30 seconds after notification, slightly before that if child process is still running
+        sleepDeadline = makeTimer(after: Constants.sleepAcknowledgementTimeout) { [weak self] in
+            guard let self, self.pendingSleepNotification == notificationID else { return }
+
+            if self.verbose {
+                print("\rChild process still running, allowing sleep…\r\n", terminator: "")
+            }
+
+            self.acknowledgeSleep()
+        }
     }
-    
-    private func waitForChildTermination(semaphore: DispatchSemaphore) {
-        let startTime = Date()
+
+    private func makeTimer(after seconds: TimeInterval, handler: @escaping () -> Void) -> DispatchSourceTimer {
+        // Strict timer is used given asyncAfter can fire up to 10% late, which would miss 30-second sleep deadline
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        timer.schedule(deadline: .now() + seconds, leeway: .milliseconds(100))
+        timer.setEventHandler(handler: handler)
+        timer.resume()
+        return timer
+    }
+
+    private func acknowledgeSleep() {
+        sleepDeadline?.cancel()
+        sleepDeadline = nil
+
+        guard let notificationID = pendingSleepNotification else { return }
+
+        pendingSleepNotification = nil
+        IOAllowPowerChange(rootPort, notificationID)
+    }
+
+    // MARK: - Shutdown
+
+    /// Sends interrupt signal (SIGINT) to child process group (unless already sent) and schedules
+    /// termination signal (SIGTERM) for when grace period has elapsed and child process is still running.
+    private func requestShutdown() {
+        guard childPID > 0 else { return }
+
+        if signalEscalation == .initial {
+            signalEscalation.escalate()
+            sendSignalToChildProcessGroup()
+        }
+
+        guard signalEscalation == .interrupt, escalationTimer == nil else { return }
+
+        // Dispatch time does not advance while computer sleeps, so grace period only counts time awake
+        escalationTimer = makeTimer(after: gracePeriod) { [weak self] in
+            guard let self, self.childPID > 0, self.signalEscalation == .interrupt else { return }
+
+            self.signalEscalation.escalate()
+            self.sendSignalToChildProcessGroup()
+        }
+    }
+
+    /// Reaps child process (only place where child process is waited for) and stops run loop so
+    /// Wakeful exits using child process status.
+    private func reapChild() {
+        guard childPID > 0 else { return }
+
         var status: Int32 = 0
-        
-        var result = waitpidRetrying(childPID, &status, WNOHANG)
-        
-        while result == 0 && Date().timeIntervalSince(startTime) < sleepGracePeriod {
-            usleep(Constants.drainDelay)
-            result = waitpidRetrying(childPID, &status, WNOHANG)
-        }
-        
-        if result == 0 {
+        guard waitpidRetrying(childPID, &status, WNOHANG) > 0 else { return }
+
+        childStatus = status
+        childPID = 0
+
+        if pendingSleepNotification != nil {
             if verbose {
-                print("\rChild process still running after grace period, sending termination signal (SIGTERM)…\r\n", terminator: "")
+                print("\rChild process terminated, allowing sleep…\r\n", terminator: "")
             }
-            
-            kill(-childPID, SIGTERM)
-            
-            let terminateStartTime = Date()
-            result = waitpidRetrying(childPID, &status, WNOHANG)
-            
-            while result == 0 && Date().timeIntervalSince(terminateStartTime) < Constants.terminationTimeout {
-                usleep(Constants.drainDelay)
-                result = waitpidRetrying(childPID, &status, WNOHANG)
-            }
+
+            acknowledgeSleep()
         }
-        
-        semaphore.signal()
+
+        CFRunLoopStop(CFRunLoopGetMain())
     }
     
     // MARK: - Process Spawning
@@ -437,6 +477,12 @@ final class WakefulRunner: @unchecked Sendable {
         winchSource = makeSignalSource(for: SIGWINCH) { [weak self] in
             self?.handleWindowSizeChange()
         }
+
+        // Ignore signals that would otherwise stop or kill Wakeful without cleanup
+        // (Ctrl+\, Ctrl+Z and writing to closed pipe)
+        signal(SIGQUIT, SIG_IGN)
+        signal(SIGTSTP, SIG_IGN)
+        signal(SIGPIPE, SIG_IGN)
     }
     
     private func blockSignal(_ signal: SignalNumber) {
@@ -447,80 +493,40 @@ final class WakefulRunner: @unchecked Sendable {
     }
     
     private func makeSignalSource(for signal: SignalNumber, handler: @escaping () -> Void) -> DispatchSourceSignal {
-        let source = DispatchSource.makeSignalSource(signal: signal, queue: .global())
+        // Handlers run on main queue so child process state is only ever touched by one thread
+        let source = DispatchSource.makeSignalSource(signal: signal, queue: .main)
         source.setEventHandler(handler: handler)
         source.resume()
         return source
     }
     
     private func handleHangup() {
-        guard childPID > 0 else {
-            cleanup()
-            exit(129)
-        }
-        
         if verbose {
-            print("\rReceived hangup signal, sending interrupt signal (SIGINT) to child process…\r\n", terminator: "")
+            print("\rReceived hangup signal…\r\n", terminator: "")
         }
-        
-        kill(-childPID, SIGINT)
-        
-        let semaphore = DispatchSemaphore(value: 0)
-        processQueue.async { [weak self] in
-            self?.waitForChildTermination(semaphore: semaphore)
-        }
-        
-        _ = semaphore.wait(timeout: .now() + sleepGracePeriod + Constants.terminationTimeout)
-        
-        cleanup()
-        exit(129)
+
+        requestShutdown()
     }
-    
+
     private func handleInterruption() {
-        guard childPID > 0, isChildProcessRunning() else {
-            cleanup()
-            exit(130)
-        }
-        
+        guard childPID > 0 else { return }
+
+        // Each Ctrl+C escalates (SIGINT, then SIGTERM, then SIGKILL)
         signalEscalation.escalate()
         sendSignalToChildProcessGroup()
-        
-        if signalEscalation.signal == SIGKILL {
-            usleep(Constants.drainDelay)
-            cleanup()
-            exit(137)
-        }
     }
-    
+
     private func handleTermination() {
-        guard childPID > 0 else {
-            cleanup()
-            exit(143)
-        }
-        
         if verbose {
-            print("\rReceived termination signal, sending interrupt signal (SIGINT) to child process…\r\n", terminator: "")
+            print("\rReceived termination signal…\r\n", terminator: "")
         }
-        
-        kill(-childPID, SIGINT)
-        
-        let semaphore = DispatchSemaphore(value: 0)
-        processQueue.async { [weak self] in
-            self?.waitForChildTermination(semaphore: semaphore)
-        }
-        
-        _ = semaphore.wait(timeout: .now() + sleepGracePeriod + Constants.terminationTimeout)
-        
-        cleanup()
-        exit(143)
+
+        requestShutdown()
     }
-    
-    private func isChildProcessRunning() -> Bool {
-        var status: Int32 = 0
-        return waitpidRetrying(childPID, &status, WNOHANG) == 0
-    }
-    
+
     private func sendSignalToChildProcessGroup() {
+        guard childPID > 0 else { return }
+
         print("\r\(signalEscalation.message)\r\n", terminator: "")
         kill(-childPID, signalEscalation.signal)
     }
@@ -549,21 +555,15 @@ final class WakefulRunner: @unchecked Sendable {
         
         blockSignal(SIGCHLD)
         
-        var finalStatus: Int32 = 0
-        let childSource = DispatchSource.makeSignalSource(signal: SIGCHLD, queue: .main)
-        
-        childSource.setEventHandler { [weak self] in
-            guard let self = self else { return }
-            var status: Int32 = 0
-            let result = waitpid(self.childPID, &status, WNOHANG)
-            if result > 0 {
-                finalStatus = status
-                childSource.cancel()
-                CFRunLoopStop(CFRunLoopGetMain())
-            }
+        childSource = makeSignalSource(for: SIGCHLD) { [weak self] in
+            self?.reapChild()
         }
-        childSource.resume()
-        
+
+        // Child process may have exited before signal source was installed
+        DispatchQueue.main.async { [weak self] in
+            self?.reapChild()
+        }
+
         CFRunLoopRun()
         
         stdinSource?.cancel()
@@ -576,7 +576,7 @@ final class WakefulRunner: @unchecked Sendable {
         usleep(Constants.drainDelay)
         drainRemainingPTYData()
         
-        return ProcessStatus(status: finalStatus).exitCode
+        return ProcessStatus(status: childStatus).exitCode
     }
     
     private func makeReadSource(from source: FileDescriptor, to destination: FileDescriptor) -> DispatchSourceRead {
@@ -590,8 +590,16 @@ final class WakefulRunner: @unchecked Sendable {
     
     private func forwardData(from source: FileDescriptor, to destination: FileDescriptor) {
         guard source.isValid, destination.isValid else { return }
-        guard let data = source.readData(count: Constants.ioBufferSize) else { return }
-        destination.writeData(data)
+
+        var buffer = [UInt8](repeating: 0, count: Constants.ioBufferSize)
+        let bytesRead = read(source, &buffer, Constants.ioBufferSize)
+
+        if bytesRead > 0 {
+            destination.writeData(Data(buffer[..<bytesRead]))
+        } else if bytesRead == 0 || (errno != EAGAIN && errno != EINTR) {
+            // Stop watching source at end of file or on error (source would otherwise fire continuously)
+            (source == STDIN_FILENO ? stdinSource : masterSource)?.cancel()
+        }
     }
     
     private func drainRemainingPTYData() {
@@ -603,6 +611,9 @@ final class WakefulRunner: @unchecked Sendable {
     // MARK: - Cleanup
     
     private func cleanup() {
+        escalationTimer?.cancel()
+        escalationTimer = nil
+        acknowledgeSleep()
         cleanupDispatchSources()
         terminalState.restore()
         closePTY()
@@ -623,11 +634,16 @@ final class WakefulRunner: @unchecked Sendable {
         termSource = nil
         winchSource?.cancel()
         winchSource = nil
-        
+        childSource?.cancel()
+        childSource = nil
+
         signal(SIGHUP, SIG_DFL)
         signal(SIGINT, SIG_DFL)
         signal(SIGTERM, SIG_DFL)
         signal(SIGWINCH, SIG_DFL)
+        signal(SIGQUIT, SIG_DFL)
+        signal(SIGTSTP, SIG_DFL)
+        signal(SIGPIPE, SIG_DFL)
     }
     
     private func closePTY() {
@@ -662,7 +678,7 @@ final class WakefulRunner: @unchecked Sendable {
 
 struct CommandLineOptions {
     var preventDisplaySleep: Bool = false
-    var sleepGracePeriod: TimeInterval = Constants.defaultGracePeriod
+    var gracePeriod: TimeInterval = Constants.defaultGracePeriod
     var verbose: Bool = false
     var command: String?
     var arguments: [String] = []
@@ -686,7 +702,12 @@ func parseCommandLine() -> CommandLineOptions? {
                 StandardError.error("-g/--grace-period requires a positive number of seconds")
                 return nil
             }
-            options.sleepGracePeriod = gracePeriod
+            if gracePeriod > Constants.maximumGracePeriod {
+                StandardError.warning("-g/--grace-period is limited to \(Int(Constants.maximumGracePeriod)) seconds (macOS forces sleep 30 seconds after sleep is requested)")
+                options.gracePeriod = Constants.maximumGracePeriod
+            } else {
+                options.gracePeriod = gracePeriod
+            }
             args.removeFirst()
 
         case "-h", "--help":
@@ -724,7 +745,7 @@ func printUsage() {
     
     Options:
       -d, --display                 Prevent computer and display from sleeping
-      -g, --grace-period <seconds>  Grace period for child process termination (default: \(Int(Constants.defaultGracePeriod)))
+      -g, --grace-period <seconds>  Seconds between interrupt and termination signals (default: \(Int(Constants.defaultGracePeriod)), maximum: \(Int(Constants.maximumGracePeriod)))
       -h, --help                    Show this help message and exit
       -v, --verbose                 Make operation more talkative
       -V, --version                 Show version number and exit
@@ -742,7 +763,7 @@ guard let options = parseCommandLine(), let command = options.command else {
 
 let runner = WakefulRunner(
     preventDisplaySleep: options.preventDisplaySleep,
-    sleepGracePeriod: options.sleepGracePeriod,
+    gracePeriod: options.gracePeriod,
     verbose: options.verbose
 )
 
