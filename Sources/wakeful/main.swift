@@ -11,11 +11,11 @@ private enum Constants {
     static let kIOMessageSystemHasPoweredOn: UInt32 = 0xE0000300
     static let ioBufferSize = 8192
     static let drainDelay: useconds_t = 100_000
-    static let version = "1.2.0"
     static let defaultGracePeriod: TimeInterval = 15.0
     static let maximumGracePeriod: TimeInterval = 25.0
     // macOS forces sleep 30 seconds after sleep notification unless acknowledged
     static let sleepAcknowledgementTimeout: TimeInterval = 28.0
+    static let version = "2.0.0"
 }
 
 // MARK: - Type Aliases
